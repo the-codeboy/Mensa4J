@@ -6,18 +6,21 @@ import com.github.codeboy.cache.MensaCacheManager;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
-import org.jsoup.nodes.TextNode;
 import org.jsoup.select.Elements;
 
 import java.io.IOException;
-import java.text.ParseException;
-import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static java.util.Calendar.*;
 
+/**
+ * RWTH Aachen canteens, scraped from the Studierendenwerk website.
+ *
+ * Since the 2026 site rewrite the menu is rendered one day per request:
+ * {@code /essen/?msp_mensa=<id>&msp_day=yyyy-MM-dd}.
+ */
 public class RWTHMensa implements Mensa {
 
     // Mapping of allergen codes to their full descriptions
@@ -66,21 +69,28 @@ public class RWTHMensa implements Mensa {
         ALLERGEN_MAP.put("N", "Weichtiere");
     }
 
+    private static final String BASE_URL = "https://www.studierendenwerk-aachen.de/essen/";
+
+    /**
+     * Maps OpenMensa canteen ids to the Studierendenwerk's internal ids.
+     */
     public static void injectRWTHCanteens(HashMap<Integer, Mensa> canteens) {
-        injectCanteen(canteens, 187, "academica", "academica", "Aachen, Mensa Academica");
-        injectCanteen(canteens, 96, "vita");
-        injectCanteen(canteens, 97, "bayernallee");
-        injectCanteen(canteens, 95, "ahornstrasse");
-        injectCanteen(canteens, 94, "templergraben", "bistro-templergraben");// yes for some reason this has multiple names
-        injectCanteen(canteens, 98, "eupenerstrasse", "eupener-strasse");
-        injectCanteen(canteens, 99, "kmac", "goethestrasse", "Aachen, KMAC");
-        //injectCanteen(canteens, 93, "forum","suedpark");// this getting to complicated. Why do they have a completely different route just for this one???
-        injectCanteen(canteens, 100, "juelich");
+        injectCanteen(canteens, 187, 3366, "Aachen, Mensa Academica");
+        injectCanteen(canteens, 96, 3361);
+        injectCanteen(canteens, 97, 3365);
+        injectCanteen(canteens, 95, 3363);
+        injectCanteen(canteens, 94, 6138);
+        injectCanteen(canteens, 98, 3362);
+        injectCanteen(canteens, 99, 3359, "Aachen, KMAC");
+        injectCanteen(canteens, 100, 3364);
+        // Mensa Südpark (OpenMensa 93) was intentionally skipped before; the new
+        // site has a stable id but the OpenMensa canteen is not canteen-mapped.
     }
 
     public static void main(String[] args) {
         OpenMensa.getInstance().reloadCanteens();
-        List<Meal> meals = OpenMensa.getInstance().getMensa(187).getMeals(true);
+        String date = args.length > 0 ? args[0] : Util.dateToString(new Date());
+        List<Meal> meals = OpenMensa.getInstance().getMensa(187).getMeals(date, true);
         for (Meal meal : meals) {
             System.out.println("\n" + meal.getName() + "\n");
             for (String s : meal.getNotes()) {
@@ -89,31 +99,25 @@ public class RWTHMensa implements Mensa {
         }
     }
 
-    private static void injectCanteen(HashMap<Integer, Mensa> canteens, int id, String webName) {
-        injectCanteen(canteens, id, webName, webName);
+    private static void injectCanteen(HashMap<Integer, Mensa> canteens, int id, int mspMensaId) {
+        injectCanteen(canteens, id, mspMensaId, null);
     }
 
-    private static void injectCanteen(HashMap<Integer, Mensa> canteens, int id, String webName, String otherWebName) {
-        injectCanteen(canteens, id, webName, otherWebName, null);
-    }
-
-    private static void injectCanteen(HashMap<Integer, Mensa> canteens, int id, String webName, String otherWebName, String overwriteName) {
+    private static void injectCanteen(HashMap<Integer, Mensa> canteens, int id, int mspMensaId, String overwriteName) {
         Mensa original = canteens.get(id);
-        RWTHMensa rwthMensa = new RWTHMensa(original, webName, otherWebName, overwriteName, id);
+        RWTHMensa rwthMensa = new RWTHMensa(original, mspMensaId, overwriteName, id);
         canteens.put(id, rwthMensa);// override the original mensa
     }
 
     private final Mensa original;
-    private final String webName;
-    private final String otherWebname;
+    private final int mspMensaId;
     private final String overwriteName;
     private final int id;
     private final Map<String, OpeningTimes> openingTimesMap = new HashMap<>();
 
-    public RWTHMensa(Mensa original, String webName, String otherWebname, String overwriteName, int id) {
+    public RWTHMensa(Mensa original, int mspMensaId, String overwriteName, int id) {
         this.original = original;
-        this.webName = webName;
-        this.otherWebname = otherWebname;
+        this.mspMensaId = mspMensaId;
         this.overwriteName = overwriteName;
         this.id = id;
     }
@@ -122,54 +126,40 @@ public class RWTHMensa implements Mensa {
         return OpenMensa.getInstance().getCacheManager();
     }
 
-    private void loadOpeningHours() throws IOException {
-        String url = "https://www.studierendenwerk-aachen.de/de/Gastronomie/mensa-" + otherWebname + "-wochenplan.html";
-        Document doc = Jsoup.connect(url).get();
-        Elements divs = doc.select("div.openings");
+    private void loadOpeningHours(Document doc) {
+        Element value = doc.selectFirst("div.msp-oeffnungszeiten span.msp-value");
+        if (value == null)
+            return;
 
-        for (Element div : divs) {
-            String openingTimesText = div.text().trim();
-            if (!openingTimesText.isEmpty() && !openingTimesText.equals(" ")) {
-                // Pattern to match day ranges and time ranges
-                Pattern pattern = Pattern.compile("(Mo\\.|Di\\.|Mi\\.|Do\\.|Fr\\.|Sa\\.|So\\.)\\.?\\s*(?:−\\s*(Mo\\.|Di\\.|Mi\\.|Do\\.|Fr\\.|Sa\\.|So\\.)\\.?)?\\s*\\d{2}:\\d{2}−\\d{2}:\\d{2}");
-                Matcher matcher = pattern.matcher(openingTimesText);
+        String[] lines = value.html().split("(?i)<br\\s*/?>");
+        Pattern pattern = Pattern.compile(
+                "(Mo|Di|Mi|Do|Fr|Sa|So)\\.?(?:\\s*[–-]\\s*(Mo|Di|Mi|Do|Fr|Sa|So)\\.?)?\\s*:\\s*(\\d{1,2}):(\\d{2})\\s*[–-]\\s*(\\d{1,2}):(\\d{2})");
 
-                while (matcher.find()) {
-                    String match = matcher.group();
-                    String startDay, endDay, times;
-                    if (match.split("−").length == 2) {// check if this is one date or a date range
-                        String[] parts = match.split("\\.");
-                        startDay = parts[0];
-                        endDay = startDay;
-                        times = parts[1].replace(" ", "");
-                    } else {
-                        String[] parts = match.split(" ");
-                        String[] days = parts[0].split("−");
-                        startDay = days[0].replace(".", "");
-                        endDay = days[1].replace(".", "");
-                        times = parts[1];
-                    }
-
-                    // Parse times into floats
-                    String[] timeParts = times.split("−");
-                    float startTime = parseTime(timeParts[0]);
-                    float endTime = parseTime(timeParts[1]);
-
-                    // Populate the map for all days in the range
-                    for (String day = startDay; !day.equals(endDay); day = getNextDay(day)) {
-                        openingTimesMap.put(day, new OpeningTimes(startTime, endTime));
-                    }
-                    openingTimesMap.put(endDay, new OpeningTimes(startTime, endTime)); // Add the end day as well
-                }
-                break;
+        openingTimesMap.clear();
+        boolean matched = false;
+        for (String raw : lines) {
+            String line = Jsoup.parse(raw).text().trim();
+            if (line.isEmpty())
+                continue;
+            Matcher matcher = pattern.matcher(line);
+            if (!matcher.find()) {
+                if (matched)
+                    break; // first block is the canteen, later ones are cafés
+                continue;
+            }
+            matched = true;
+            String startDay = matcher.group(1);
+            String endDay = matcher.group(2) == null ? startDay : matcher.group(2);
+            float startTime = Integer.parseInt(matcher.group(3)) + Integer.parseInt(matcher.group(4)) / 60f;
+            float endTime = Integer.parseInt(matcher.group(5)) + Integer.parseInt(matcher.group(6)) / 60f;
+            String day = startDay;
+            while (true) {
+                openingTimesMap.put(day, new OpeningTimes(startTime, endTime));
+                if (day.equals(endDay))
+                    break;
+                day = getNextDay(day);
             }
         }
-    }
-
-    // Helper function to parse time string into float (e.g., "11:30" -> 11.5)
-    private static float parseTime(String timeString) {
-        String[] parts = timeString.split(":");
-        return Integer.parseInt(parts[0]) + (Float.parseFloat(parts[1]) / 60);
     }
 
     // Helper function to get the next day in the week (e.g., "Mo" -> "Di")
@@ -194,221 +184,82 @@ public class RWTHMensa implements Mensa {
         }
     }
 
-
     public void loadNewMeals() {
         try {
-            //loadOpeningHours();
-            loadMeals();
-        } catch (IOException | ParseException e) {
+            loadMeals(Util.dateToString(new Date()));
+        } catch (IOException e) {
             throw new RuntimeException(e);
         }
     }
 
-    private void loadMeals() throws IOException, ParseException {
-        String url = "https://www.studierendenwerk-aachen.de/speiseplaene/" + webName + "-w.html";
+    private void loadMeals(String date) throws IOException {
+        String url = BASE_URL + "?msp_mensa=" + mspMensaId + "&msp_day=" + date;
         Document doc = Jsoup.connect(url).get();
+        loadOpeningHours(doc);
 
-        String[] dateStrings = parseDates(doc);
-
-        Elements dayPanels = doc.select("div.default-panel, div.active-panel");
-
-        for (int i = 0; i < dayPanels.size(); i++) {
-            Element dayPanel = dayPanels.get(i);
-            List<Meal> mealsForDay = new ArrayList<>();
-
-            parseMainMeals(dayPanel, mealsForDay);
-
-            parseSideDishes(dayPanel, mealsForDay);
-
-            getCacheManager().cacheMeals(id, dateStrings[i], mealsForDay);
-        }
-    }
-
-    /**
-     * Extracts and formats the dates from the menu page.
-     */
-    private String[] parseDates(Document doc) throws ParseException {
-        Elements dateHeaders = doc.select("h3.default-headline, h3.active-headline");
-        String[] dateStrings = new String[dateHeaders.size()];
-        SimpleDateFormat parser = new SimpleDateFormat("dd.MM.yyyy");
-
-        for (int i = 0; i < dateHeaders.size(); i++) {
-            Element dateHeader = dateHeaders.get(i);
-            String dateText = dateHeader.child(0).text();
-            // Extract date from format "Montag, 13.10.2025"
-            String dateString = dateText.split(" ")[1];
-            Date dateObject = parser.parse(dateString);
-            dateStrings[i] = Util.dateToString(dateObject);
-        }
-
-        return dateStrings;
-    }
-
-    /**
-     * Parses main meals from a day panel.
-     */
-    private void parseMainMeals(Element dayPanel, List<Meal> mealsForDay) {
-        Element menuesTable = dayPanel.selectFirst("table.menues");
-        if (menuesTable == null) {
-            return;
-        }
-
-        Element tbody = menuesTable.selectFirst("tbody");
-        if (tbody == null) {
-            return;
-        }
-
-        Elements mealRows = tbody.select("tr");
-        for (Element mealRow : mealRows) {
-            Meal meal = parseMealRow(mealRow);
-            if (meal != null) {
-                mealsForDay.add(meal);
-            }
-        }
-    }
-
-    /**
-     * Parses a single meal row from the main meals table.
-     */
-    private Meal parseMealRow(Element mealRow) {
-        // Extract dietary tags from CSS classes (e.g., vegan, OLV, Schwein, etc.)
-        Set<String> dietaryTags = extractDietaryTags(mealRow);
-
-        Element menueWrapper = mealRow.selectFirst("td.menue-wrapper");
-        if (menueWrapper == null) {
-            return null;
-        }
-
-        // Extract category (e.g., "Tellergericht", "Vegetarisch", etc.)
-        Element categoryElement = menueWrapper.selectFirst("span.menue-category");
-        String category = categoryElement != null ? categoryElement.text() : "";
-
-        // Extract description and allergen information
-        Element menueDesc = menueWrapper.selectFirst("span.menue-desc");
-        if (menueDesc == null) {
-            return null;
-        }
-
-        Element expandNutr = menueDesc.selectFirst("span.expand-nutr");
-        if (expandNutr == null) {
-            return null;
-        }
-
-        // Get the meal description (text before allergen info)
-        String description = expandNutr.ownText();
-
-        // Extract allergen information from <sup> tags
-        List<String> allergens = extractAllergens(expandNutr);
-
-        // Combine dietary tags with allergen information
-        List<String> notes = new ArrayList<>(dietaryTags);
-        notes.addAll(allergens);
-
-        // Extract price
-        String price = extractPrice(menueWrapper);
-
-        return new Meal(description, category, notes, new Prices(price, null, null, null));
-    }
-
-    /**
-     * Extracts dietary tags from CSS classes, filtering out non-dietary classes.
-     */
-    private Set<String> extractDietaryTags(Element mealRow) {
-        Set<String> tags = new HashSet<>(mealRow.classNames());
-        // Remove CSS styling classes that are not dietary information
-        tags.remove("bg-color");
-        tags.remove("even");
-        tags.remove("odd");
-        return tags;
-    }
-
-    /**
-     * Extracts allergen information from <sup> tags and converts codes to full descriptions.
-     * Example: <sup> A,A1,A3,A5</sup> -> ["Gluten", "Weizen", "Gerste", "Dinkel"]
-     */
-    private List<String> extractAllergens(Element expandNutr) {
-        List<String> allergens = new ArrayList<>();
-        Elements supElements = expandNutr.select("sup");
-
-        for (Element sup : supElements) {
-            String allergenText = sup.text().trim();
-            if (!allergenText.isEmpty() && !allergenText.equals("Preis ohne Pfand")) {
-                // Split by comma and add each allergen code
-                String[] codes = allergenText.split(",");
-                for (String code : codes) {
-                    String trimmedCode = code.trim();
-                    if (!trimmedCode.isEmpty()) {
-                        // Convert code to full description, fallback to code if not found
-                        String allergenName = ALLERGEN_MAP.getOrDefault(trimmedCode, trimmedCode);
-                        System.out.println(trimmedCode + " " + allergenName);
-                        allergens.add(allergenName);
-                    }
-                }
-            }
-        }
-
-        return allergens;
-    }
-
-    /**
-     * Extracts price from the menu wrapper element.
-     */
-    private String extractPrice(Element menueWrapper) {
-        Element priceElement = menueWrapper.selectFirst("span.menue-price");
-        if (priceElement == null) {
-            return "0.0";
-        }
-
-        String priceText = priceElement.text().trim();
-        // Extract price before the € symbol and replace comma with dot
-        String[] parts = priceText.split(" ");
-        if (parts.length > 0) {
-            return parts[0].replace(",", ".");
-        }
-
-        return "0.0";
-    }
-
-    /**
-     * Parses side dishes (Beilagen) from a day panel.
-     */
-    private void parseSideDishes(Element dayPanel, List<Meal> mealsForDay) {
-        Element extrasTable = dayPanel.selectFirst("table.extras");
-        if (extrasTable == null) {
-            return;
-        }
-
-        Elements beilagenWrappers = extrasTable.select("td.menue-wrapper");
-        Prices noPrices = new Prices(null, null, null, null);
-
-        for (Element wrapper : beilagenWrappers) {
-            Element categoryElement = wrapper.selectFirst("span.menue-category");
-            String category = categoryElement != null ? categoryElement.text() : "Beilage";
-
-            Element menueDesc = wrapper.selectFirst("span.menue-desc");
-            if (menueDesc == null) {
+        List<Meal> mealsForDay = new ArrayList<>();
+        for (Element entry : doc.select("li.msp-gericht")) {
+            Element nameElement = entry.selectFirst("span.msp-gericht-name");
+            if (nameElement == null)
                 continue;
+            String name = nameElement.ownText().replaceAll("\\s+", " ").trim();
+            if (name.isEmpty())
+                continue;
+
+            Element categoryElement = entry.selectFirst(".msp-gericht-kategorie");
+            String category = categoryElement == null ? ""
+                    : categoryElement.text().replaceAll(":\\s*$", "").trim();
+
+            Set<String> notes = new LinkedHashSet<>();
+            for (Element icon : entry.select("span.msp-diet-icon")) {
+                String label = icon.attr("aria-label").trim();
+                if (!label.isEmpty())
+                    notes.add(normalizeDietLabel(label));
             }
-
-            // Parse each side dish (text nodes separated by "oder")
-            for (TextNode textNode : menueDesc.textNodes()) {
-                String text = textNode.text().trim();
-                // Remove the leading "+" if present
-                text = text.replaceFirst("^\\+\\s*", "").trim();
-
-                if (!text.isEmpty() && !text.equals("oder")) {
-                    // Extract allergens from sup tags
-                    List<String> allergens = extractAllergens(menueDesc);
-
-                    Meal sideDish = new Meal(text, category, allergens, noPrices);
-                    mealsForDay.add(sideDish);
+            for (Element sup : entry.select("sup.msp-code")) {
+                for (String code : sup.text().split(",")) {
+                    code = code.trim();
+                    if (!code.isEmpty())
+                        notes.add(ALLERGEN_MAP.getOrDefault(code, code));
                 }
             }
+
+            String students = extractPrice(entry, "msp-preis-student");
+            String employees = extractPrice(entry, "msp-preis-mitarbeiter");
+            String others = extractPrice(entry, "msp-preis-gast");
+
+            mealsForDay.add(new Meal(name, category, new ArrayList<>(notes),
+                    new Prices(students, employees, null, others)));
+        }
+
+        getCacheManager().cacheMeals(id, date, mealsForDay);
+    }
+
+    private static String normalizeDietLabel(String label) {
+        switch (label) {
+            case "Vegan":
+                return "vegan";
+            case "Vegetarisch":
+                return "vegetarisch";
+            default:
+                return label;
         }
     }
 
-    public void reloadMeals() throws IOException, ParseException {
-        loadMeals();
+    private static String extractPrice(Element entry, String cssClass) {
+        Element element = entry.selectFirst("span." + cssClass);
+        if (element == null)
+            return null;
+        String text = element.text()
+                .replace("€", "")
+                .replace("\u00a0", " ")
+                .replace(",", ".")
+                .trim();
+        return text.isEmpty() ? null : text;
+    }
+
+    public void reloadMeals() throws IOException {
+        loadMeals(Util.dateToString(new Date()));
     }
 
     private OpeningTimes getOpeningTimes(Date date) {
@@ -468,7 +319,11 @@ public class RWTHMensa implements Mensa {
             }
         }
 
-        loadNewMeals();
+        try {
+            loadMeals(date);
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
 
         List<Meal> freshMeals = getCacheManager().getCachedMeals(id, date);
         return freshMeals != null ? freshMeals : Collections.emptyList();
@@ -498,9 +353,8 @@ public class RWTHMensa implements Mensa {
     public String getName() {
         if (overwriteName != null) {
             return overwriteName;
-        }
-        else if (original == null) {
-            return webName;
+        } else if (original == null) {
+            return "Mensa " + mspMensaId;
         }
         return original.getName();
     }
@@ -539,7 +393,6 @@ public class RWTHMensa implements Mensa {
     public float getOpeningTime(Date date) {
         return getOpeningTimes(date).startTime;
     }
-
 
     @Override
     public float getClosingTime(Date date) {

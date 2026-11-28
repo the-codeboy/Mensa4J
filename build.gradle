@@ -1,9 +1,23 @@
 plugins {
-    id 'java'
+    id 'java-library'
+    id 'maven-publish'
+    id 'application'
 }
 
-group 'ml.codeboy'
-version '1.0-SNAPSHOT'
+application {
+    mainClass = 'com.github.codeboy.api.RWTHMensa'
+}
+
+group 'com.github.the-codeboy'
+version 'SNAPSHOT'
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+        }
+    }
+}
 
 repositories {
     mavenCentral()
